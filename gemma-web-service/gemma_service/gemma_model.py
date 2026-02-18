@@ -17,31 +17,23 @@
 import os
 import re
 from dotenv import load_dotenv
-
-# Set the backbend before importing Keras
-os.environ["KERAS_BACKEND"] = "jax"
-# Avoid memory fragmentation on JAX backend.
-os.environ["XLA_PYTHON_CLIENT_MEM_FRACTION"] = "1.00"
-
-import keras_nlp
+from transformers import AutoProcessor, Gemma3ForConditionalGeneration
+from PIL import Image
+import requests
+import torch
 
 # set Gemma model version
-gemma_model_id = "gemma2_instruct_2b_en"
+gemma_model_id =  "google/gemma-3-12b-it"
 
 def initialize_model():
     """Loads environment variables and configures the Gemma model."""
     load_dotenv()
-    kaggle_username = os.getenv('KAGGLE_USERNAME')
-    if not kaggle_username:
-        raise ValueError("KAGGLE_USERNAME environment variable not found. Did you set it in your .env file?")
-    kaggle_key = os.getenv('KAGGLE_KEY')
-    if not kaggle_key:
-        raise ValueError("KAGGLE_KEY environment variable not found. Did you set it in your .env file?")
-
-    # create instance of Gemma model
-    gemma = keras_nlp.models.GemmaCausalLM.from_preset(gemma_model_id)
-    #gemma.summary() # FOR TESTING ONLY
+    gemma = Gemma3ForConditionalGeneration.from_pretrained(
+        gemma_model_id, device_map="auto"
+    ).eval()
     return gemma  # Return the initialized model
+
+gemma_processor = AutoProcessor.from_pretrained(gemma_model_id)
 
 def create_model_instance():
     """Creates a message processor function with a persistent model."""
@@ -49,25 +41,40 @@ def create_model_instance():
 
     def process_message(prompt_text):
         """Processes a message using a local Gemma model."""
-        input = f"<start_of_turn>user\n{prompt_text}<end_of_turn>\n<start_of_turn>model\n"
-        response = model.generate(input, max_length=1024)
-        response = trim_response(input, response)
+        messages = [
+            {
+                "role": "system",
+                "content": [{"type": "text", "text": """
+You are a helpful assistant.
+You are assisting a programmer with coding tasks.
+If requested to write code you will do so, following the instructions to the letter.
+You will not however explain everything you did, and you will output only the code requested.
+You are paying attention to exact style of the code given and will try to reproduce it in any new code added or where it is modified.
+Here you take particular care to align assignment operators especially, but also ternary operators, and really all operators and other symbols above eachother where possible.
+"""}]
+            },
+            {
+                "role": "user",
+                "content": [
+                    {"type": "text", "text": f"{prompt_text}"}
+                ]
+            }
+        ]
+        inputs = gemma_processor.apply_chat_template(
+            messages, add_generation_prompt=True, tokenize=True,
+            return_dict=True, return_tensors="pt"
+        ).to(model.device, dtype=torch.bfloat16)
+
+        input_len = inputs["input_ids"].shape[-1]
+
+        with torch.inference_mode():
+            generation = model.generate(**inputs, max_new_tokens=1024, do_sample=False)
+            generation = generation[0][input_len:]
+
+        response = gemma_processor.decode(generation, skip_special_tokens=True)
         return response
 
     return process_message
-
-def trim_response(prefix, response_text):
-  """
-  Removes prompt prefix and suffix "<end_of_turn>".
-  Args:
-      prefix: Prompt prefix text.
-      response_text: The response text.
-  Returns:
-      The trimmed substring, or original if string prefix and suffix are not found.
-  """
-  response_text = response_text.removeprefix(prefix)
-  response_text = response_text.removesuffix("<end_of_turn>")
-  return response_text
 
 def get_model_id():
     return gemma_model_id
